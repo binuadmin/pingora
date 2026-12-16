@@ -324,6 +324,19 @@ where
                 },
 
                 body = rx.recv(), if !request_done => {
+                    // A request with no body (such as a WebSocket GET) queues its
+                    // empty body terminator before the 101 response arrives. If the
+                    // 101 is processed first, that stale pre-upgrade Body task is
+                    // still in the pipe. Once the session is upgraded, only
+                    // UpgradedBody tasks (or channel closure) represent the
+                    // downstream stream; consuming the stale terminator would
+                    // finish the request and close the tunnel immediately.
+                    if client_session.was_upgraded()
+                        && matches!(&body, Some(HttpTask::Body(..)))
+                    {
+                        trace!("discarding stale pre-upgrade body task after 101");
+                        continue;
+                    }
                     match send_body_to1(client_session, body).await {
                         Ok(send_done) => {
                             request_done = send_done;
@@ -1206,6 +1219,88 @@ mod tests {
             .await
             .expect("test request should parse");
         session
+    }
+
+    #[tokio::test]
+    async fn upgrade_discards_stale_pre_upgrade_body_task() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::mpsc;
+
+        let (mut origin, upstream_io) = tokio::io::duplex(1024);
+        let mut client_session = HttpSessionV1::new(Box::new(upstream_io));
+        let mut request = RequestHeader::build("GET", b"/", Some(3)).unwrap();
+        request.insert_header("Connection", "Upgrade").unwrap();
+        request.insert_header("Upgrade", "websocket").unwrap();
+        request.insert_header("Content-Length", "0").unwrap();
+        client_session
+            .write_request_header(Box::new(request))
+            .await
+            .unwrap();
+
+        let mut req_buf = [0u8; 256];
+        let n = origin.read(&mut req_buf).await.unwrap();
+        assert!(req_buf[..n].ends_with(b"\r\n\r\n"));
+        origin
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let proxy = HttpProxy::new(ResponseFilter101, Arc::new(ServerConf::default()));
+        let (upstream_tx, mut upstream_rx) = mpsc::channel::<HttpTask>(TASK_BUFFER_SIZE);
+        let (body_tx, body_rx) = mpsc::channel::<HttpTask>(TASK_BUFFER_SIZE);
+        let proxy_task = tokio::spawn(async move {
+            proxy
+                .proxy_handle_upstream(
+                    &mut client_session,
+                    upstream_tx,
+                    body_rx,
+                    Arc::new(AtomicU8::new(0)),
+                )
+                .await
+        });
+
+        let task = tokio::time::timeout(std::time::Duration::from_secs(5), upstream_rx.recv())
+            .await
+            .expect("timed out waiting for 101")
+            .expect("proxy exited before sending 101");
+        match task {
+            HttpTask::Header(header, _) => assert_eq!(header.status, 101),
+            other => panic!("expected 101 header task, got {other:?}"),
+        }
+
+        // The downstream half queues the empty request-body terminator before
+        // the 101 is read. Once the session is upgraded it is stale framing
+        // from the old protocol and must not finish the tunnel.
+        body_tx.send(HttpTask::Body(None, true)).await.unwrap();
+        body_tx
+            .send(HttpTask::UpgradedBody(
+                Some(Bytes::from_static(b"ping")),
+                false,
+            ))
+            .await
+            .unwrap();
+        body_tx
+            .send(HttpTask::UpgradedBody(None, true))
+            .await
+            .unwrap();
+
+        let mut received = [0u8; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            origin.read_exact(&mut received),
+        )
+        .await
+        .expect("timed out waiting for upgraded frame")
+        .unwrap();
+        assert_eq!(&received, b"ping");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), proxy_task)
+            .await
+            .expect("timed out waiting for proxy task")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
